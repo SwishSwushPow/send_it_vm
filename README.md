@@ -161,7 +161,7 @@ These take the same form as `--mount`, with host paths absolute or starting with
 | [`claude-md.sh`](provision-scripts/claude-md.sh) | Installs a `CLAUDE.md` that tells Claude Code about the VM, as `/etc/claude-code/CLAUDE.md`, so a `~/.claude` shared from the Mac doesn't hide it |
 | [`pi.sh`](provision-scripts/pi.sh) | Installs Node.js and the Pi coding agent |
 | [`tailscale.sh`](provision-scripts/tailscale.sh) | Joins each VM to your tailnet on boot as `sendit-<project>`, so your other devices can reach it; needs setup in the Tailscale admin console, described in the script |
-| [`rex.sh`](provision-scripts/rex.sh) | Installs Rex and runs a Rex server as the VM's user from boot, which Rex for Mac reaches over SSH with [`sendit ssh-config`](#usage) |
+| [`rex.sh`](provision-scripts/rex.sh) | Installs Rex and runs a Rex server as the VM's user from boot, which Rex for Mac reaches over SSH with [`sendit ssh-config`](#usage); sets up Rex's skill and hooks for coding agents, so Claude Code resumes after a reboot |
 | [`rex-tailscale.sh`](provision-scripts/rex-tailscale.sh) | Rex as `rex.sh` sets it up, and also served over HTTPS through Tailscale Serve, so Rex on your other devices, e.g. Rex for iOS, can reach the VM; calls `rex.sh` and `tailscale.sh` |
 
 [`images/example.sh`](images/example.sh) calls some of them. Copy what you want to `~/.config/sendit/provision-scripts/` and `~/.config/sendit/images/`.

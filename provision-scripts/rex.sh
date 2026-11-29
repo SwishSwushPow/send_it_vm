@@ -14,11 +14,14 @@
 # sleeps. systemd also holds its socket (rex.socket), so that a server
 # stopped with `rex server stop` comes back on the next connection. The
 # server saves its sessions when the VM shuts down and brings them back at
-# the next boot, as new shells in the directories they were in.
+# the next boot, in the directories they were in: as new shells, or for
+# programs that Rex can resume, such as Claude Code with the hook set up
+# below, as those programs again.
 #
-# Rex installs from its public package repository, on the preview channel:
-# without --channel, install.sh would fall back to snapshot builds until Rex
-# has a stable release. Updates come with a rebuilt image.
+# Rex installs from its public package repository, on the preview channel,
+# named here so that the image stays on it: install.sh picks preview by
+# itself only until Rex has a stable release. Updates come with a rebuilt
+# image.
 
 curl -fsSL https://pkgs.superlogical.com/rex/install.sh |
     sudo sh -s -- --channel preview
@@ -26,10 +29,19 @@ curl -fsSL https://pkgs.superlogical.com/rex/install.sh |
 # command, so this also makes sure apt installed Rex.
 rex version > /dev/null
 
+# Rex's skill and hooks for coding agents: the skill teaches them the rex
+# command, and Claude Code's hook tells it which Rex session and pane it
+# runs in, and lets Rex resume it after a reboot. Setup covers the agents
+# installed so far, so call this script after the agents' scripts, such as
+# claude-code.sh, and puts the skill in ~/.agents/skills, which Codex,
+# OpenCode and Pi read. It doesn't start a Rex server.
+rex skill setup
+
 # What `systemctl --user enable rex.socket rex.service` does, which needs
-# dev's user manager, and that doesn't run while the image is built. Both:
-# with the socket alone, the server would start only on the first
-# connection, and Rex's login server (rex-tailscale.sh) fails that one.
+# dev's user manager, and that doesn't run while the image is built (nor
+# does `rex server install`, which also turns on lingering, see below).
+# Both: with the socket alone, the server, and the sessions it brings back,
+# would start only on the first connection.
 mkdir -p ~/.config/systemd/user/sockets.target.wants ~/.config/systemd/user/default.target.wants
 ln -sf /usr/lib/systemd/user/rex.socket ~/.config/systemd/user/sockets.target.wants/rex.socket
 ln -sf /usr/lib/systemd/user/rex.service ~/.config/systemd/user/default.target.wants/rex.service

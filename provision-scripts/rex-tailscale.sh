@@ -10,9 +10,10 @@
 # Rex server, the one rex.sh runs: the same sessions as over SSH. It
 # listens on the VM's tailnet addresses only: HTTPS on port 443 through
 # Tailscale Serve, and plain HTTP that Tailscale encrypts on port 7297. Rex
-# for Mac and Rex for iOS refuse plain HTTP, so they need Serve, and so
-# HTTPS certificates turned on for the tailnet (admin console, DNS page);
-# the rex CLI can use either. The VM keeps no Tailscale state, so the Serve
+# for Mac, Rex for iOS and the rex CLI can use either, but the apps work
+# best over HTTPS, which needs HTTPS certificates turned on for the tailnet
+# (admin console, DNS page); without them, add
+# http://sendit-<project>.<tailnet>.ts.net:7297 instead. The VM keeps no Tailscale state, so the Serve
 # configuration is set again at every boot. Each new VM gets a certificate
 # from Let's Encrypt on its first HTTPS connection, which allows only 5 a
 # week for the same name: reset one project's VM more often than that, and
@@ -107,7 +108,7 @@ sudo chmod 755 /usr/local/bin/sendit-rex-address
 sudo tee /etc/profile.d/sendit-rex.sh > /dev/null <<'EOF'
 case $- in
 *i*)
-    if [ -z "${REX_SESSION-}" ]; then
+    if [ -z "${REX_BLOCK-}" ]; then
         if sendit_rex=$(sendit-rex-address 10 2>&1); then
             printf '  Rex: %s (Add Remote Host… in Rex on your other devices)\n\n' "$sendit_rex"
         else
