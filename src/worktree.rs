@@ -7,10 +7,11 @@
 //! (`worktree.useRelativePaths`).
 //!
 //! The worktree's `.git` is shared with its VM, which can rewrite it when
-//! `.git` is exposed, or create one where there is none. Trusted alone, it
-//! would let a VM name any other project as its main worktree, and get a
-//! copy of that project's VM on its next creation. The back link lives in
-//! the main worktree's `.git`, out of the VM's reach, so both must agree.
+//! `.git` is exposed read-write, or create one where there is none. Trusted
+//! alone, it would let a VM name any other project as its main worktree,
+//! and get a copy of that project's VM on its next creation. The back link
+//! lives in the main worktree's `.git`, which the VM can change only when
+//! that is its own repository, so both must agree.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -62,6 +63,61 @@ pub fn linked_worktree(root: &Path) -> Option<(PathBuf, &Path)> {
         main.join(sub)
     };
     Some((main, top))
+}
+
+/// The git metadata of a linked worktree, as its VM shares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedGit {
+    /// The repository's common directory, the main worktree's `.git`.
+    pub common: PathBuf,
+    /// The worktree's directory in `<common>/worktrees/`.
+    pub id: String,
+}
+
+/// The git metadata of `root` if it is the top of a linked worktree, as
+/// `linked_worktree` checks it, not a subdirectory of one: git in the VM
+/// finds the repository through the project's own `.git` only.
+pub fn linked_git(root: &Path) -> Option<LinkedGit> {
+    let (_, top) = linked_worktree(root)?;
+    if top != root {
+        return None;
+    }
+    let gitdir = read_link(&root.join(".git"), "gitdir: ")?;
+    let common = gitdir.parent()?.parent()?.to_path_buf();
+    let id = gitdir.file_name()?.to_str()?.to_string();
+    // As git names them; the guest's mount manifest is line-based and
+    // space-separated.
+    valid_id(&id).then_some(LinkedGit { common, id })
+}
+
+/// Whether `id`, a worktree's directory in `<common>/worktrees/`, fits the
+/// guest's line-based, space-separated mount manifest. git makes ids from
+/// the worktree's folder, without spaces but e.g. with umlauts. The
+/// guest's mount script checks the same.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id
+            .chars()
+            .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+}
+
+/// The canonical directory that `dot_git`, a `.git` directory, symlink or
+/// file, leads to, if it does by a relative path, which git in a VM that
+/// shares the directories on the way can follow too.
+pub fn relative_repository(dot_git: &Path) -> Option<PathBuf> {
+    let metadata = fs::symlink_metadata(dot_git).ok()?;
+    if metadata.is_file() {
+        if Path::new(&link_text(dot_git, "gitdir: ")?).is_absolute() {
+            return None;
+        }
+        read_link(dot_git, "gitdir: ")
+    } else {
+        if metadata.is_symlink() && fs::read_link(dot_git).ok()?.is_absolute() {
+            return None;
+        }
+        dot_git.canonicalize().ok()
+    }
 }
 
 /// The git directories that git on the Mac may use in `root` or one of the
@@ -242,6 +298,12 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
 /// The canonical path in a one-line link file, after `prefix`. Relative
 /// paths are relative to the file's directory.
 fn read_link(file: &Path, prefix: &str) -> Option<PathBuf> {
+    let target = link_text(file, prefix)?;
+    file.parent()?.join(target).canonicalize().ok()
+}
+
+/// The path in a one-line link file, after `prefix`, as written.
+fn link_text(file: &Path, prefix: &str) -> Option<String> {
     // Not a symlink, nor a FIFO, which would block the read.
     if !fs::symlink_metadata(file).ok()?.is_file() {
         return None;
@@ -256,7 +318,7 @@ fn read_link(file: &Path, prefix: &str) -> Option<PathBuf> {
     if target.is_empty() || target.contains('\n') {
         return None;
     }
-    file.parent()?.join(target).canonicalize().ok()
+    Some(target.to_string())
 }
 
 #[cfg(test)]
@@ -528,6 +590,30 @@ mod tests {
         assert!(error.to_string().contains("--from <remote>/y"), "{error:#}");
         let y = open(&repo, "y", Some("b/y"), None).unwrap();
         assert_eq!(upstream(&y), "b/y");
+    }
+
+    #[test]
+    fn finds_the_git_metadata_of_a_linked_worktree() {
+        let temp = TempDir::new("worktree-linked-git");
+        let (main, wt) = layout(temp.path());
+        assert_eq!(
+            linked_git(&wt),
+            Some(LinkedGit {
+                common: main.join(".git"),
+                id: "wt".into()
+            })
+        );
+        // Not for the main worktree, nor a subdirectory of the linked one.
+        assert_eq!(linked_git(&main), None);
+        let sub = wt.join("src");
+        fs::create_dir(&sub).unwrap();
+        assert_eq!(linked_git(&sub), None);
+
+        assert!(valid_id("feature-x.2_b"));
+        assert!(valid_id("über"));
+        for id in ["", ".hidden", "a b", "a\tb", "a\nb"] {
+            assert!(!valid_id(id), "{id:?}");
+        }
     }
 
     #[test]

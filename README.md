@@ -64,11 +64,11 @@ The project is mounted at `/home/dev/<name>`, where login shells start. `run` al
 - `--cpus N` and `--memory 8G`
 - `--mount HOST[:GUEST][:ro|rw]`: shares another directory, read-only unless `:rw`, at `/mnt/<name>` without `GUEST`. Repeatable. Think twice before `:rw`: the VM can then change files the Mac runs later, such as a crate's `build.rs` in `~/.cargo/registry`.
 - `--read-only`: shares the project read-only. Builds that write into it, such as `target/` or `node_modules/`, must be pointed elsewhere.
-- `--expose-git`: lets the VM see and change `.git`, including the hooks and config git on the Mac runs.
+- `--expose-git`: lets the VM see and change the project's git repository, including the hooks and config git on the Mac runs. `--expose-git=read-only` lets git in the VM only read it: `git status`, `diff`, `log` and `blame` work, while commits, branches and anything else that writes fail with "Read-only file system", and the VM still changes the code. See [Git in the VM](#git-in-the-vm).
 - `--image NAME`: the base image to create the VM from. Later runs keep using it.
 - `--network MODE` and `--network-allow DEST`: what the VM may connect to (see [Network](#network)). Repeatable for `--network-allow`.
 
-`run` asks before sharing a directory, even read-only, that contains your home directory, or that contains or sits inside sendit's own files (`~/.config/sendit`, `~/.cache/sendit`, `~/.sendit` or `$SENDIT_VM_DIR`), following symlinks, e.g. a provisioning script linked from a dotfiles repository: through those the VM could become root or run commands on the Mac. It also asks before sharing the project's git repository through another share, e.g. of a parent folder, or for a linked worktree, of the main worktree, as only the project's own share hides `.git`. sendit can't trace hard links, so link scripts and image files with symlinks.
+`run` asks before sharing a directory, even read-only, that contains your home directory, or that contains or sits inside sendit's own files (`~/.config/sendit`, `~/.cache/sendit`, `~/.sendit` or `$SENDIT_VM_DIR`), following symlinks, e.g. a provisioning script linked from a dotfiles repository: through those the VM could become root or run commands on the Mac. It also asks before sharing the project's git repository through another share, e.g. of a parent folder, or for a linked worktree, of the main worktree, as only the project's own share hides `.git`; with `--expose-git=read-only`, only through a read-write share. sendit can't trace hard links, so link scripts and image files with symlinks.
 
 ## Configuration
 
@@ -89,7 +89,7 @@ image = "rust"            # the base image new VMs are made from; default "defau
 cpus = 6
 
 [projects."~/Code/app"]
-expose-git = true
+expose-git = "read-only"  # false (the default), "read-only" or true
 
 [projects."~/Code/vendor"]
 read-only = true          # share the project directory read-only
@@ -172,12 +172,24 @@ These take the same form as `--mount`, with host paths absolute or starting with
 
 Any linked worktree gets its own VM, named after the main worktree's VM (or folder, while that has none) and the worktree's folder: `my-app-feature-x` for the worktree in `my-app.worktrees/feature-x` of the project whose VM is `my-app`. If the main worktree has a stopped VM made from the same image, the worktree's VM starts as an instant copy of it, with everything installed, logged into and cached there, and the same SSH host keys and machine ID. A copy of a running VM could miss unwritten data, so while the main VM runs, `sendit run` asks whether to use the base image instead (default: no, stop the main VM first). `--fresh` starts from the base image, the main VM's unless `--image` or the config names another; for a worktree whose VM is a copy already, `sendit reset` it first. A worktree also uses its main worktree's `[projects."<path>"]` table unless it has its own. Subdirectories map to the same subdirectory of the main worktree for both. `sendit status` shows which VM a worktree's VM is, or will be, a copy of.
 
+### Git in the VM
+
+`expose-git` (or `--expose-git`) says what the VM may do with the project's git repository:
+
+- `false`, the default: `.git` is hidden.
+- `"read-only"`: git in the VM reads the repository, e.g. for an agent that implements a feature, looks at the history and shows its changes with `git diff`, but can't commit, push what it committed, or change the hooks and config git on the Mac runs. The VM can still copy what it reads and send it wherever its [network](#network) lets it, including with credentials it finds in `.git/config`, e.g. a token in a remote's URL.
+- `true`: the VM may change anything in it, including the hooks and config git on the Mac runs, which trusts the VM with your Mac.
+
+For a [linked worktree](#git-worktrees), its history is in the main worktree's `.git`, so read-only and read-write share that, with every branch's history and every worktree's state, at `/run/sendit/git`; the worktree's `.git` file in the VM points there. The project must be the repository's top or the worktree's: in a subdirectory, as in a monorepo, git in the VM doesn't find the repository, and `run` and `status` say so. A `.git` symlink, or a `.git` file that isn't a linked worktree's, e.g. a submodule's, can't be shared read-only, so `"read-only"` treats it as `false` does, and `run` and `status` say so. As with `false`, only a `.git` file is masked, not a symlink, nor where either leads: if that is in the project, e.g. `.bare`, the project's share exposes the repository read-write, and `run` asks first.
+
+The VM's `/etc/gitconfig` includes a few settings that let git there use the repository: `safe.directory = *`, as the shared files look owned by root for a moment after root looked at them; `core.checkStat = minimal`, as the file details that git on the Mac records never match those in the VM, which would make git read every file again; and with `true`, `gc.worktreePruneExpire = never`, as the worktrees' paths on the Mac don't exist in the VM. An explicit `git worktree prune` there still deletes the metadata of worktrees made on the Mac after the VM booted, or of every linked worktree in a main worktree's VM. Git uses its index from the Mac and the VM alike, so after the VM changed it, the next `git status` on the Mac reads the files it touched again.
+
 ## Limits
 
 The VM is a boundary, but not one that makes it safe to run anything in it and then trust the project folder:
 
-- Hiding `.git` relies on root in the VM staying out of reach. The read-only mount is made inside the VM, so anything that gets root there can remove it and change the history, hooks or config that git on the Mac runs. Root could come from a kernel exploit, something a provisioning script left behind, or a package installed with `sendit ssh --root`.
-- Only the top-level `.git` is hidden, and only if it exists at boot. The VM can plant a repository elsewhere: a `.git` in a subfolder, a submodule's `.git` swapped for its own, or a top-level one in a project that had none. Its config can run a command, e.g. through `core.fsmonitor`, as soon as git on the Mac looks inside: a `git status` in the project root is enough for a submodule, as is a shell prompt or editor showing git status in a subfolder.
+- Hiding `.git`, or sharing it read-only, relies on root in the VM staying out of reach. The read-only mount is made inside the VM, so anything that gets root there can remove it and change the history, hooks or config that git on the Mac runs; only a linked worktree's main `.git` is read-only from the Mac's side too. Root could come from a kernel exploit, something a provisioning script left behind, or a package installed with `sendit ssh --root`.
+- Only the top-level `.git` is hidden, and only if it exists at boot. The VM can plant a repository elsewhere: a `.git` in a subfolder, a submodule's `.git` swapped for its own, or a top-level one in a project that had none. Its config can run a command, e.g. through `core.fsmonitor`, as soon as git on the Mac looks inside: a `git status` in the project root is enough for a submodule, as is a shell prompt or editor showing git status in a subfolder. The same goes for hooks or config that `.git` takes from the project, e.g. through `core.hooksPath = .husky/_` in `.git/config`, or hooks in `.git/hooks` that are symlinks into the project, also with `expose-git = "read-only"`.
 - More generally, anything the VM changes may run on the Mac later: `build.rs`, `.cargo/config.toml`, Makefiles, `package.json` scripts, `.vscode/tasks.json`, test suites. Review the changes before building or running them on the Mac.
 - Console output and `sendit ssh` sessions go straight to your terminal, escape sequences included. Depending on the terminal, these can set its title or, through OSC 52, the clipboard, so a later paste into a shell runs what the VM chose. Check your terminal's clipboard settings.
 - The VM reaches the internet, so it can send what it reads anywhere, through DNS too. `network = "internet"` keeps it from the local network, the Mac and other VMs only as far as addresses tell: not from a VPN on the Mac that routes public addresses, networks the Mac joins after the VM booted, your router's other IPv6 networks (e.g. a guest network), what your router's public address reaches (its admin page, forwarded ports), or local names that a proxy on the Mac answering DNS with fake addresses in `198.18.0.0/15` resolves. With `network = "open"`, the VM reaches the local network and every service on the Mac that listens on more than `127.0.0.1`, such as Remote Login or File Sharing.

@@ -11,7 +11,11 @@
 //!
 //! Hiding `.git` keeps it out of reach of the guest user, which has no root
 //! rights to unmount the mask. Only the host can become root in the guest
-//! (`sendit ssh --root`).
+//! (`sendit ssh --root`). Read-only access to git keeps the mask and mounts
+//! a read-only share of the repository over it, so the mask stays if that
+//! fails. For a linked worktree, whose `.git` file points to the main
+//! worktree's `.git` on the Mac, that share is the main worktree's `.git`,
+//! and the guest masks the `.git` file with one that points to the share.
 
 use std::fmt::Write;
 use std::fs;
@@ -19,13 +23,21 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::config::VmSettings;
+use crate::config::{GitAccess, VmSettings};
 use crate::network;
+use crate::worktree::{self, LinkedGit};
 
 pub const META_TAG: &str = "sendit-meta";
 const MOUNT_SCRIPT: &str = include_str!("assets/sendit-mounts.sh");
 const NETWORK_SCRIPT: &str = include_str!("assets/sendit-network.sh");
 const BANNER: &str = include_str!("assets/banner.txt");
+
+/// The virtiofs tag of the shared git repository.
+const GIT_TAG: &str = "git";
+/// Where the guest mounts a linked worktree's common git directory, the
+/// main worktree's `.git`: next to the meta share, out of the way of
+/// configured mounts.
+const LINKED_GIT_GUEST: &str = "/run/sendit/git";
 
 /// The login message below the banner.
 const MOTD: &str = "  Light and fast VMs. Your project is in your home directory.
@@ -48,9 +60,16 @@ pub struct Share {
 /// are now (see `network::host_networks`).
 pub fn prepare(settings: &VmSettings, meta_dir: &Path) -> Result<Vec<Share>> {
     fs::create_dir_all(meta_dir).with_context(|| format!("creating {}", meta_dir.display()))?;
+    let git = Git::of(settings);
     fs::write(
         meta_dir.join("mounts"),
-        manifest(settings, host_timezone().as_deref()),
+        manifest(settings, &git, host_timezone().as_deref()),
+    )?;
+    // Written even while `.git` is hidden: the VM's /etc/gitconfig keeps
+    // including it once git was exposed.
+    fs::write(
+        meta_dir.join("gitconfig"),
+        gitconfig(settings.expose_git, &settings.project().guest),
     )?;
     fs::write(meta_dir.join("mount.sh"), MOUNT_SCRIPT)?;
     fs::write(meta_dir.join("motd"), motd(settings))?;
@@ -59,7 +78,120 @@ pub fn prepare(settings: &VmSettings, meta_dir: &Path) -> Result<Vec<Share>> {
         network::ruleset(&settings.network, &network::host_networks()),
     )?;
     fs::write(meta_dir.join("network.sh"), NETWORK_SCRIPT)?;
-    Ok(shares(settings, meta_dir))
+    Ok(shares(settings, &git, meta_dir))
+}
+
+/// Why git in the VM can't use the project's repository as `expose-git`
+/// asks, if it can't.
+pub fn git_limit(settings: &VmSettings) -> Option<&'static str> {
+    let host = &settings.project().host;
+    let dot_git = host.join(".git");
+    let git = Git::of(settings);
+    if settings.expose_git == GitAccess::Hidden {
+        None
+    } else if fs::symlink_metadata(&dot_git).is_err() {
+        // In a subdirectory of the repository, as in a monorepo.
+        (!worktree::git_dirs(host).is_empty())
+            .then_some("the repository's .git is above the project, out of the VM's sight")
+    } else if git == Git::Hidden {
+        Some(
+            "its .git is a symlink, or a file that isn't a linked worktree's, which can't be \
+             shared read-only, so it is treated as with expose-git = false",
+        )
+    } else if git == Git::Exposed
+        && !worktree::relative_repository(&dot_git).is_some_and(|r| r.starts_with(host))
+    {
+        // E.g. a submodule's, whose repository is in the superproject's
+        // `.git`, or one that names the Mac's path of the project.
+        Some(
+            "its .git leads outside the project, or by a path on the Mac, where the VM \
+             doesn't see the repository",
+        )
+    } else {
+        None
+    }
+}
+
+/// How the VM gets at the project's git repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Git {
+    /// `<project>/.git` is masked with an empty read-only mount, if it
+    /// exists. Also for read-only access to a `.git` that can't be shared
+    /// read-only: a file that isn't a linked worktree's, e.g. a
+    /// submodule's, which the VM could point elsewhere, or a symlink.
+    Hidden,
+    /// `<project>/.git` is part of the project share.
+    Exposed,
+    /// The `.git` directory, masked and then shared read-only on top.
+    ReadOnly(PathBuf),
+    /// A linked worktree: its `.git` file masked with one that points to
+    /// the main worktree's `.git`, shared at `LINKED_GIT_GUEST`.
+    Linked(LinkedGit),
+}
+
+impl Git {
+    fn of(settings: &VmSettings) -> Self {
+        let host = &settings.project().host;
+        if settings.expose_git == GitAccess::Hidden {
+            return Self::Hidden;
+        }
+        if let Some(linked) = worktree::linked_git(host) {
+            return Self::Linked(linked);
+        }
+        let dot_git = host.join(".git");
+        match settings.expose_git {
+            GitAccess::ReadWrite => Self::Exposed,
+            _ if fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_dir()) => {
+                Self::ReadOnly(dot_git)
+            }
+            _ => Self::Hidden,
+        }
+    }
+
+    /// The share of the repository, if it has one of its own.
+    fn share(&self, access: GitAccess) -> Option<Share> {
+        let (host, read_only) = match self {
+            Self::ReadOnly(dot_git) => (dot_git.clone(), true),
+            Self::Linked(linked) => (linked.common.clone(), access != GitAccess::ReadWrite),
+            Self::Hidden | Self::Exposed => return None,
+        };
+        Some(Share {
+            tag: GIT_TAG.into(),
+            host,
+            read_only,
+        })
+    }
+}
+
+/// Git settings for the VM, which its /etc/gitconfig includes. Empty while
+/// `.git` is hidden.
+///
+/// Files in a share look owned by whoever asks, and for about a second
+/// after root looked at them, by root: git would then refuse the
+/// repository as someone else's. Trusted are only the shared repositories:
+/// git running as root elsewhere keeps refusing those of the user. The stat data that git on the Mac keeps
+/// in the index (inode, device, owner) never matches what the VM sees, so
+/// every file would look changed and be read again on each `git status`.
+/// Worktrees of the shared repository that the VM can't see, at paths
+/// only the Mac has, would look gone, and `git gc` would delete their
+/// metadata after three months.
+fn gitconfig(access: GitAccess, project: &Path) -> String {
+    let mut text = String::from("# Written by sendit on every boot.\n");
+    if access != GitAccess::Hidden {
+        // The project, repositories in it, e.g. submodules, and a linked
+        // worktree's main `.git`.
+        let project = project.display().to_string();
+        text.push_str("[safe]\n");
+        for dir in [&project, &format!("{project}/*"), LINKED_GIT_GUEST] {
+            let quoted = dir.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(text, "\tdirectory = \"{quoted}\"");
+        }
+        text.push_str("[core]\n\tcheckStat = minimal\n");
+    }
+    if access == GitAccess::ReadWrite {
+        text.push_str("[gc]\n\tworktreePruneExpire = never\n");
+    }
+    text
 }
 
 /// The virtiofs tag of `settings.mounts[i]`.
@@ -70,7 +202,7 @@ fn tag(i: usize) -> String {
     }
 }
 
-fn shares(settings: &VmSettings, meta_dir: &Path) -> Vec<Share> {
+fn shares(settings: &VmSettings, git: &Git, meta_dir: &Path) -> Vec<Share> {
     let meta = Share {
         tag: META_TAG.into(),
         host: meta_dir.to_path_buf(),
@@ -81,7 +213,10 @@ fn shares(settings: &VmSettings, meta_dir: &Path) -> Vec<Share> {
         host: mount.host.clone(),
         read_only: mount.read_only,
     });
-    std::iter::once(meta).chain(mounts).collect()
+    std::iter::once(meta)
+        .chain(mounts)
+        .chain(git.share(settings.expose_git))
+        .collect()
 }
 
 /// The host's time zone as an IANA name such as `Europe/Berlin`, read from
@@ -110,9 +245,10 @@ fn timezone_name(target: &Path) -> Option<String> {
 
 /// One line per action, applied in order:
 /// `share <tag> <ro|rw> <guest path>`, `hide <guest path>`,
-/// `workdir <guest path>` and `timezone <name>`. `Config::resolve` has made
-/// sure the guest paths fit on a line.
-fn manifest(settings: &VmSettings, timezone: Option<&str>) -> String {
+/// `gitfile <guest path> <gitdir>`, `worktrees <common> <id> <.git>`,
+/// `gitconfig`, `workdir <guest path>` and `timezone <name>`.
+/// `Config::resolve` has made sure the guest paths fit on a line.
+fn manifest(settings: &VmSettings, git: &Git, timezone: Option<&str>) -> String {
     let mut text = String::from("# Generated by sendit; applied by mount.sh on boot.\n");
     for (i, mount) in settings.mounts.iter().enumerate() {
         let _ = writeln!(
@@ -124,8 +260,36 @@ fn manifest(settings: &VmSettings, timezone: Option<&str>) -> String {
         );
     }
     let project = &settings.project().guest;
-    if !settings.expose_git {
-        let _ = writeln!(text, "hide {}", project.join(".git").display());
+    let dot_git = project.join(".git");
+    // Masked first, so that it stays masked if what goes on top fails.
+    if *git != Git::Exposed {
+        let _ = writeln!(text, "hide {}", dot_git.display());
+    }
+    if let Some(share) = git.share(settings.expose_git) {
+        let mode = if share.read_only { "ro" } else { "rw" };
+        match git {
+            Git::Linked(linked) => {
+                let _ = writeln!(text, "share {GIT_TAG} {mode} {LINKED_GIT_GUEST}");
+                let _ = writeln!(
+                    text,
+                    "gitfile {} {LINKED_GIT_GUEST}/worktrees/{}",
+                    dot_git.display(),
+                    linked.id
+                );
+                let _ = writeln!(
+                    text,
+                    "worktrees {LINKED_GIT_GUEST} {} {}",
+                    linked.id,
+                    dot_git.display()
+                );
+            }
+            _ => {
+                let _ = writeln!(text, "share {GIT_TAG} {mode} {}", dot_git.display());
+            }
+        }
+    }
+    if settings.expose_git != GitAccess::Hidden {
+        text.push_str("gitconfig\n");
     }
     let _ = writeln!(text, "workdir {}", project.display());
     if let Some(timezone) = timezone {
@@ -149,8 +313,9 @@ fn motd(settings: &VmSettings) -> String {
 mod tests {
     use super::*;
     use crate::config::{ByteSize, GUEST_USER, Mount};
+    use crate::util::TempDir;
 
-    fn settings(expose_git: bool) -> VmSettings {
+    fn settings(expose_git: GitAccess) -> VmSettings {
         let mount = |host: &str, guest: &str, read_only| Mount {
             host: host.into(),
             guest: guest.into(),
@@ -174,8 +339,8 @@ mod tests {
 
     #[test]
     fn builds_shares_and_manifest() {
-        let settings = settings(false);
-        let shares = shares(&settings, Path::new("/vm/run/meta"));
+        let settings = settings(GitAccess::Hidden);
+        let shares = shares(&settings, &Git::Hidden, Path::new("/vm/run/meta"));
         let tags: Vec<_> = shares.iter().map(|s| s.tag.as_str()).collect();
         assert_eq!(tags, ["sendit-meta", "project", "m0", "m1"]);
         assert!(shares[0].read_only);
@@ -183,7 +348,7 @@ mod tests {
         assert!(shares[2].read_only);
 
         assert_eq!(
-            manifest(&settings, Some("Europe/Berlin")),
+            manifest(&settings, &Git::Hidden, Some("Europe/Berlin")),
             "# Generated by sendit; applied by mount.sh on boot.\n\
              share project rw /home/dev/p\n\
              share m0 ro /mnt/my data\n\
@@ -192,7 +357,7 @@ mod tests {
              workdir /home/dev/p\n\
              timezone Europe/Berlin\n"
         );
-        assert!(!manifest(&settings, None).contains("timezone"));
+        assert!(!manifest(&settings, &Git::Hidden, None).contains("timezone"));
     }
 
     #[test]
@@ -222,16 +387,188 @@ mod tests {
 
     #[test]
     fn leaves_out_the_banner_on_request() {
-        let mut settings = settings(false);
+        let mut settings = settings(GitAccess::Hidden);
         assert!(motd(&settings).contains(BANNER));
         settings.banner = false;
         assert!(!motd(&settings).contains(BANNER));
         assert!(motd(&settings).ends_with(MOTD));
     }
 
+    /// The git lines of the manifest, and the git share, if any.
+    fn git_parts(access: GitAccess, git: &Git) -> (String, Option<Share>) {
+        let settings = settings(access);
+        let text = manifest(&settings, git, None);
+        let start = text.find("share m1").unwrap();
+        let lines = text[start..]
+            .lines()
+            .skip(1)
+            .filter(|line| !line.starts_with("workdir"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let share = shares(&settings, git, Path::new("/meta"))
+            .into_iter()
+            .find(|share| share.tag == GIT_TAG);
+        (lines, share)
+    }
+
     #[test]
     fn exposes_git_on_request() {
-        assert!(!manifest(&settings(true), None).contains("hide"));
+        let (lines, share) = git_parts(GitAccess::ReadWrite, &Git::Exposed);
+        assert_eq!(lines, "gitconfig\n");
+        assert_eq!(share, None);
+    }
+
+    #[test]
+    fn shares_git_read_only_on_top_of_the_mask() {
+        let git = Git::ReadOnly("/p/.git".into());
+        let (lines, share) = git_parts(GitAccess::ReadOnly, &git);
+        assert_eq!(
+            lines,
+            "hide /home/dev/p/.git\n\
+             share git ro /home/dev/p/.git\n\
+             gitconfig\n"
+        );
+        let share = share.unwrap();
+        assert_eq!(share.host, Path::new("/p/.git"));
+        assert!(share.read_only);
+    }
+
+    #[test]
+    fn shares_a_linked_worktrees_repository() {
+        let git = Git::Linked(LinkedGit {
+            common: "/r/.git".into(),
+            id: "feat".into(),
+        });
+        for (access, mode) in [(GitAccess::ReadOnly, "ro"), (GitAccess::ReadWrite, "rw")] {
+            let (lines, share) = git_parts(access, &git);
+            assert_eq!(
+                lines,
+                format!(
+                    "hide /home/dev/p/.git\n\
+                     share git {mode} /run/sendit/git\n\
+                     gitfile /home/dev/p/.git /run/sendit/git/worktrees/feat\n\
+                     worktrees /run/sendit/git feat /home/dev/p/.git\n\
+                     gitconfig\n"
+                )
+            );
+            let share = share.unwrap();
+            assert_eq!(share.host, Path::new("/r/.git"));
+            assert_eq!(share.read_only, mode == "ro");
+        }
+    }
+
+    #[test]
+    fn picks_how_to_share_git() {
+        let temp = TempDir::new("mounts-git");
+        let of = |access, project: &Path| {
+            let mut settings = settings(access);
+            settings.mounts[0].host = project.to_path_buf();
+            Git::of(&settings)
+        };
+        use GitAccess::*;
+
+        let (main, wt) = worktree::layout(temp.path());
+        fs::create_dir(main.join(".git/objects")).unwrap();
+        let linked = Git::Linked(worktree::linked_git(&wt).unwrap());
+        assert_eq!(of(Hidden, &wt), Git::Hidden);
+        assert_eq!(of(ReadOnly, &wt), linked);
+        assert_eq!(of(ReadWrite, &wt), linked);
+
+        assert_eq!(of(Hidden, &main), Git::Hidden);
+        assert_eq!(of(ReadOnly, &main), Git::ReadOnly(main.join(".git")));
+        assert_eq!(of(ReadWrite, &main), Git::Exposed);
+
+        // A .git file that isn't a linked worktree's, which the VM could
+        // point elsewhere, and a symlink, stay hidden for read-only access.
+        let other = temp.path().join("other");
+        fs::create_dir_all(other.join(".bare")).unwrap();
+        fs::write(other.join(".git"), "gitdir: .bare\n").unwrap();
+        assert_eq!(of(ReadOnly, &other), Git::Hidden);
+        assert_eq!(of(ReadWrite, &other), Git::Exposed);
+        fs::remove_file(other.join(".git")).unwrap();
+        std::os::unix::fs::symlink(".bare", other.join(".git")).unwrap();
+        assert_eq!(of(ReadOnly, &other), Git::Hidden);
+        // As does a project without a .git of its own.
+        assert_eq!(of(ReadOnly, &main.join(".git/objects")), Git::Hidden);
+    }
+
+    #[test]
+    fn says_when_git_cant_be_shared_as_asked() {
+        let temp = TempDir::new("mounts-git-limit");
+        let limit = |access, project: &Path| {
+            let mut settings = settings(access);
+            settings.mounts[0].host = project.to_path_buf();
+            git_limit(&settings)
+        };
+        let (main, _) = worktree::layout(temp.path());
+        let sub = main.join("web");
+        fs::create_dir(&sub).unwrap();
+        assert_eq!(limit(GitAccess::ReadOnly, &main), None);
+        assert_eq!(limit(GitAccess::Hidden, &sub), None);
+        assert!(limit(GitAccess::ReadWrite, &sub).unwrap().contains("above"));
+
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        // Not in a repository at all, as far as the test can tell: `temp`
+        // may be in one.
+        if worktree::git_dirs(&other).is_empty() {
+            assert_eq!(limit(GitAccess::ReadOnly, &other), None);
+        }
+        fs::write(other.join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert!(
+            limit(GitAccess::ReadOnly, &other)
+                .unwrap()
+                .contains("= false")
+        );
+        assert!(
+            limit(GitAccess::ReadWrite, &other)
+                .unwrap()
+                .contains("outside")
+        );
+        // Unless it leads into the project.
+        fs::create_dir(other.join(".bare")).unwrap();
+        fs::write(other.join(".git"), "gitdir: .bare\n").unwrap();
+        assert_eq!(limit(GitAccess::ReadWrite, &other), None);
+        fs::remove_file(other.join(".git")).unwrap();
+        std::os::unix::fs::symlink(".bare", other.join(".git")).unwrap();
+        assert_eq!(limit(GitAccess::ReadWrite, &other), None);
+        fs::remove_file(other.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&main, other.join(".git")).unwrap();
+        assert!(
+            limit(GitAccess::ReadWrite, &other)
+                .unwrap()
+                .contains("outside")
+        );
+        // Into the project, but by the Mac's path.
+        fs::remove_file(other.join(".git")).unwrap();
+        std::os::unix::fs::symlink(other.join(".bare"), other.join(".git")).unwrap();
+        assert!(limit(GitAccess::ReadWrite, &other).is_some());
+        fs::remove_file(other.join(".git")).unwrap();
+        let absolute = format!("gitdir: {}\n", other.join(".bare").display());
+        fs::write(other.join(".git"), absolute).unwrap();
+        assert!(limit(GitAccess::ReadWrite, &other).is_some());
+        assert_eq!(limit(GitAccess::ReadWrite, &main), None);
+    }
+
+    #[test]
+    fn configures_git_for_shared_repositories() {
+        let project = Path::new("/home/dev/my \"app\"");
+        let hidden = gitconfig(GitAccess::Hidden, project);
+        assert!(!hidden.contains('['), "{hidden}");
+        let read_only = gitconfig(GitAccess::ReadOnly, project);
+        assert!(
+            read_only.contains(
+                "[safe]\n\
+                 \tdirectory = \"/home/dev/my \\\"app\\\"\"\n\
+                 \tdirectory = \"/home/dev/my \\\"app\\\"/*\"\n\
+                 \tdirectory = \"/run/sendit/git\"\n"
+            ),
+            "{read_only}"
+        );
+        assert!(read_only.contains("checkStat = minimal"));
+        assert!(!read_only.contains("worktreePruneExpire"));
+        let read_write = gitconfig(GitAccess::ReadWrite, project);
+        assert!(read_write.contains("worktreePruneExpire = never"));
     }
 
     #[test]
@@ -240,6 +577,9 @@ mod tests {
         assert!(MOUNT_SCRIPT.contains("hide)"));
         assert!(MOUNT_SCRIPT.contains("workdir)"));
         assert!(MOUNT_SCRIPT.contains("timezone)"));
+        for kind in ["gitfile)", "worktrees)", "gitconfig)"] {
+            assert!(MOUNT_SCRIPT.contains(kind), "{kind}");
+        }
         assert!(MOUNT_SCRIPT.contains(&format!("\nuser={GUEST_USER}\n")));
     }
 }

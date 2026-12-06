@@ -32,7 +32,7 @@ pub use commands::{
     Stale, StatusReport, VmInfo, VmRow, VmState, VmStatus, image_rows, list_rows, prune_plan,
     status_report, vm_images,
 };
-pub use config::{ByteSize, Config, Mount, MountSpec, Resources, Settings, VmSettings};
+pub use config::{ByteSize, Config, GitAccess, Mount, MountSpec, Resources, Settings, VmSettings};
 pub use network::{Allow, Mode};
 pub use paths::{ImageName, Paths, Project, VmName};
 pub use project_vm::find;

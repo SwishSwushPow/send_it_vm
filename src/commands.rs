@@ -12,14 +12,14 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Result, bail, ensure};
 
 use crate::cli::{Cli, RunArgs};
-use crate::config::{ByteSize, Config, VmSettings};
-use crate::network;
+use crate::config::{ByteSize, Config, GitAccess, VmSettings};
 use crate::paths::{ImageName, Paths, Project, VmName};
 use crate::project_vm::{self, Detach, Metadata, NewVm, Origin, State};
 use crate::provision::{self, BaseState};
 use crate::util::canonical;
 use crate::vm::{self, VmDir};
 use crate::worktree;
+use crate::{mounts, network};
 
 /// `sendit run`: returns the exit code for the process.
 pub fn run(paths: &Paths, cli: &Cli, args: &RunArgs, cwd: &Path) -> Result<i32> {
@@ -84,6 +84,9 @@ pub fn run(paths: &Paths, cli: &Cli, args: &RunArgs, cwd: &Path) -> Result<i32> 
     // In the background, the process that started this one has asked, and
     // there is no terminal to ask on.
     if detach != Detach::Background {
+        if let Some(limit) = mounts::git_limit(&settings) {
+            eprintln!("Note: git in the VM won't see the repository as expose-git asks: {limit}.");
+        }
         confirm_shares(paths, &settings)?;
     }
     let note = match new_vm {
@@ -106,9 +109,10 @@ pub fn run(paths: &Paths, cli: &Cli, args: &RunArgs, cwd: &Path) -> Result<i32> 
 /// become root (the root SSH key), add shares on the next run (the config
 /// file) or run commands as root on the next boot (a VM's mount script).
 /// Read-only shares count too: reading the root key is enough. Unless
-/// `.git` is exposed, the same goes for the project's git repository, whose
-/// hooks and config git on the Mac runs, through any share but the
-/// project's own, which hides `.git` alone. Fails with `Declined` if the
+/// `.git` is exposed read-write, the same goes for the project's git
+/// repository, whose hooks and config git on the Mac runs, through any
+/// share but the project's own, which hides `.git` alone; with read-only
+/// access, only through read-write shares. Fails with `Declined` if the
 /// user says no.
 pub fn confirm_shares(paths: &Paths, settings: &VmSettings) -> Result<()> {
     let risky = risky_shares(paths, settings);
@@ -172,9 +176,10 @@ fn risky_shares(paths: &Paths, settings: &VmSettings) -> Vec<String> {
     // there may be more, e.g. for a subdirectory of a repository, and a
     // `.git` file or symlink leads to the repository elsewhere: in the main
     // worktree's `.git` for a linked worktree, or e.g. in `.bare` in the
-    // project, which its own share then exposes too.
+    // project, which its own share then exposes too. With read-only
+    // access, only shares that could change it count.
     let mut git = Vec::new();
-    if !settings.expose_git {
+    if settings.expose_git != GitAccess::ReadWrite {
         for dir in worktree::git_dirs(&settings.project().host) {
             git.extend(
                 protected_paths(&dir)
@@ -192,8 +197,10 @@ fn risky_shares(paths: &Paths, settings: &VmSettings) -> Vec<String> {
         .enumerate()
         .filter_map(|(i, mount)| {
             let host = &mount.host;
+            let read_only_git = settings.expose_git == GitAccess::ReadOnly && mount.read_only;
             let git = git
                 .iter()
+                .filter(|_| !read_only_git)
                 .filter(|(path, _, _)| i > 0 || !path.starts_with(&hidden));
             let reason = if home.starts_with(host) {
                 "contains your home directory".to_string()
@@ -1146,14 +1153,10 @@ pub fn status(paths: &Paths, project: &Project, settings: &VmSettings) -> Result
     println!("cpus     {}", settings.cpus);
     println!("memory   {}", settings.memory);
     println!("disk     {} max", settings.disk_size);
-    println!(
-        ".git     {}",
-        if settings.expose_git {
-            "visible"
-        } else {
-            "hidden"
-        }
-    );
+    match mounts::git_limit(settings) {
+        Some(limit) => println!(".git     {}, but {limit}", settings.expose_git.describe()),
+        None => println!(".git     {}", settings.expose_git.describe()),
+    }
     let network = settings.network.describe();
     match &report.applied_network {
         Some(applied) if *applied != network => {
@@ -1181,7 +1184,7 @@ mod tests {
     use crate::util::TempDir;
 
     /// Settings that share `mounts`, the first one as the project.
-    fn sharing(mounts: &[Mount], expose_git: bool) -> VmSettings {
+    fn sharing(mounts: &[Mount], expose_git: GitAccess) -> VmSettings {
         VmSettings {
             cpus: 1,
             memory: ByteSize::gib(1),
@@ -1385,7 +1388,7 @@ mod tests {
             guest: "/mnt/x".into(),
             read_only,
         };
-        let risky = |mounts: &[Mount]| risky_shares(&paths, &sharing(mounts, true));
+        let risky = |mounts: &[Mount]| risky_shares(&paths, &sharing(mounts, GitAccess::ReadWrite));
 
         assert!(risky(&[mount(&home.join("code/proj"), false)]).is_empty());
         assert_eq!(
@@ -1536,10 +1539,16 @@ mod tests {
         let shown = |path: &Path| path.display().to_string();
 
         // The project's own share hides `.git`.
-        assert!(risky_shares(&paths, &sharing(std::slice::from_ref(&project), false)).is_empty());
-        assert!(risky(&app.join("src"), false).is_empty());
+        assert!(
+            risky_shares(
+                &paths,
+                &sharing(std::slice::from_ref(&project), GitAccess::Hidden)
+            )
+            .is_empty()
+        );
+        assert!(risky(&app.join("src"), GitAccess::Hidden).is_empty());
         assert_eq!(
-            risky(&code, false),
+            risky(&code, GitAccess::Hidden),
             [format!(
                 "{} (read-only) contains the project's git repository ({})",
                 shown(&code),
@@ -1547,16 +1556,23 @@ mod tests {
             )]
         );
         // The project again, at another guest path.
-        assert_eq!(risky(&app, false).len(), 1);
+        assert_eq!(risky(&app, GitAccess::Hidden).len(), 1);
         assert_eq!(
-            risky(&app.join(".git/hooks"), false),
+            risky(&app.join(".git/hooks"), GitAccess::Hidden),
             [format!(
                 "{} (read-only) is inside the project's git repository ({})",
                 shown(&app.join(".git/hooks")),
                 shown(&app.join(".git"))
             )]
         );
-        assert!(risky(&code, true).is_empty());
+        assert!(risky(&code, GitAccess::ReadWrite).is_empty());
+        // Read-only access lets other shares read it, but not change it.
+        assert!(risky(&code, GitAccess::ReadOnly).is_empty());
+        let read_write = [project.clone(), mount(&code, false)];
+        assert_eq!(
+            risky_shares(&paths, &sharing(&read_write, GitAccess::ReadOnly)).len(),
+            1
+        );
 
         // The repository a subdirectory is in.
         let web = app.join("src/web");
@@ -1565,7 +1581,7 @@ mod tests {
         let risky = |extra: &Path| {
             risky_shares(
                 &paths,
-                &sharing(&[project.clone(), mount(extra, true)], false),
+                &sharing(&[project.clone(), mount(extra, true)], GitAccess::Hidden),
             )
         };
         assert!(risky(&app.join("src")).is_empty());
@@ -1577,7 +1593,7 @@ mod tests {
         let risky = |extra: &Path| {
             risky_shares(
                 &paths,
-                &sharing(&[project.clone(), mount(extra, true)], false),
+                &sharing(&[project.clone(), mount(extra, true)], GitAccess::Hidden),
             )
         };
         assert_eq!(
@@ -1592,8 +1608,12 @@ mod tests {
         // A repository in the project that `.git` leads to, which the
         // project's own share exposes: the bare repository of worktrees
         // inside the project, and a `.git` symlink.
-        let alone =
-            |project: &Path| risky_shares(&paths, &sharing(&[mount(project, false)], false));
+        let alone = |project: &Path| {
+            risky_shares(
+                &paths,
+                &sharing(&[mount(project, false)], GitAccess::Hidden),
+            )
+        };
         let bare = temp.path().join("bare");
         fs::create_dir_all(bare.join(".bare")).unwrap();
         fs::write(bare.join(".git"), "gitdir: ./.bare\n").unwrap();
@@ -1643,7 +1663,12 @@ mod tests {
         )
         .unwrap();
         let paths = Paths::new(home.clone());
-        let risky = |dir: &str| risky_shares(&paths, &sharing(&[mount(home.join(dir))], true));
+        let risky = |dir: &str| {
+            risky_shares(
+                &paths,
+                &sharing(&[mount(home.join(dir))], GitAccess::ReadWrite),
+            )
+        };
         assert_eq!(
             risky("dotfiles"),
             [
@@ -1674,7 +1699,12 @@ mod tests {
             .unwrap();
         std::os::unix::fs::symlink(home.join("dotfiles/config"), home.join(".config")).unwrap();
         let paths = Paths::new(home.clone());
-        let risky = |dir: &str| risky_shares(&paths, &sharing(&[mount(home.join(dir))], true));
+        let risky = |dir: &str| {
+            risky_shares(
+                &paths,
+                &sharing(&[mount(home.join(dir))], GitAccess::ReadWrite),
+            )
+        };
         assert_eq!(
             risky("dotfiles"),
             [

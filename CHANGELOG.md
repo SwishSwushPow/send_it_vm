@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `expose-git = "read-only"`, or `sendit run --expose-git=read-only`, lets git in the VM read the project's repository but not change it: `git status`, `diff`, `log` and `blame` work, commits and branches fail, and the VM still changes the code, e.g. for an agent that should draw on the history but not commit. `true` and a bare `--expose-git` still share it read-write, and `--expose-git=false` hides it again where the config exposes it.
+- Git works in a linked worktree's VM: with `expose-git`, read-only or read-write, the VM shares the main worktree's `.git`, which holds the history, and the worktree's `.git` file in the VM points there. Before, git in it found no repository. So a project table with `expose-git = true`, which its worktrees use too, now gives each worktree's VM the main worktree's `.git` read-write, with every branch.
+- With `.git` exposed, git in the VM no longer takes the repository for someone else's when the VM's root has just looked at it, nor reads every file again because the Mac's index doesn't match, and `git gc` there leaves the metadata of worktrees whose paths only the Mac has. Its `/etc/gitconfig` includes a few settings for that.
+
 ## 0.11.0 - 2026-11-12
 
 ### Added

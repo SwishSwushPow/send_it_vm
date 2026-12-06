@@ -400,6 +400,157 @@ fn shares_the_project_and_mounts() {
     vm.fails("touch ~/shares/new.txt");
     vm.fails("touch ~/shares/.git/HEAD");
     vm.stop();
+
+    // With --expose-git=read-only, only .git is.
+    let vm = project.run(&["--expose-git=read-only"]);
+    assert_eq!(vm.ok("cat ~/shares/.git/HEAD"), "ref: refs/heads/main");
+    vm.fails("touch ~/shares/.git/HEAD");
+    vm.fails("touch ~/shares/.git/new");
+    vm.ok("touch ~/shares/new.txt");
+    vm.stop();
+    // And hidden again without it.
+    let vm = project.run(&[]);
+    assert_eq!(vm.ok("ls -A ~/shares/.git"), "");
+    vm.stop();
+
+    // A .git file that isn't a linked worktree's stays hidden.
+    fs::remove_dir_all(project.dir.join(".git")).unwrap();
+    fs::write(project.dir.join(".git"), "gitdir: elsewhere\n").unwrap();
+    let vm = project.run(&["--expose-git=read-only"]);
+    assert_eq!(vm.ok("wc -c < ~/shares/.git"), "0");
+    // Written to /dev/null, which masks it.
+    vm.ok("echo 'gitdir: x' > ~/shares/.git");
+    let log = fs::read_to_string(&vm.log).unwrap();
+    assert!(log.contains("Note: git in the VM won't see"), "{log}");
+    vm.stop();
+    assert_eq!(
+        fs::read_to_string(project.dir.join(".git")).unwrap(),
+        "gitdir: elsewhere\n"
+    );
+}
+
+/// Runs git on the Mac in `dir`, without the user's configuration, and
+/// returns its trimmed output.
+fn host_git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    text(&output.stdout).trim().to_string()
+}
+
+#[test]
+#[ignore = "boots VMs; run with `cargo test --test vm -- --ignored`"]
+fn shares_git_read_only_or_read_write() {
+    let _slot = vm_slot();
+    let project = Project::new("repo");
+    let worktrees = project.dir.with_extension("worktrees");
+    let _ = fs::remove_dir_all(&worktrees);
+    let git = |args: &[&str]| host_git(&project.dir, args);
+    git(&["init", "-q", "-b", "main"]);
+    fs::write(project.dir.join("hello.txt"), "hello\n").unwrap();
+    git(&["add", "hello.txt"]);
+    git(&["commit", "-q", "-m", "first"]);
+    // A folder name that isn't ASCII, which git keeps in the worktree's id
+    // and the VM in the project's path.
+    let feat = worktrees.join("über");
+    for (branch, dir) in [("feat", &feat), ("other", &worktrees.join("other"))] {
+        git(&["worktree", "add", "-q", "-b", branch, dir.to_str().unwrap()]);
+    }
+    let dot_git = fs::read_to_string(feat.join(".git")).unwrap();
+    let back_link = project.dir.join(".git/worktrees/über/gitdir");
+    let back = fs::read_to_string(&back_link).unwrap();
+    let commit = "git -c user.name=t -c user.email=t@t commit -q";
+
+    // Read-only: git reads, and the VM changes the code but not .git.
+    let vm = project.run(&["--expose-git=read-only"]);
+    assert_eq!(vm.ok("git log --format=%s"), "first");
+    assert_eq!(vm.ok("git status --porcelain"), "");
+    vm.ok("echo changed > hello.txt");
+    assert_eq!(vm.ok("git diff --name-only"), "hello.txt");
+    vm.fails(&format!("{commit} -am second"));
+    vm.fails("git branch b");
+    vm.fails("touch .git/x");
+    vm.stop();
+    assert_eq!(git(&["diff", "--name-only"]), "hello.txt");
+    git(&["checkout", "-q", "--", "hello.txt"]);
+
+    // A linked worktree's VM reads the main worktree's .git.
+    let worktree = Project::existing(project.env, feat.clone());
+    let vm = worktree.run(&["--expose-git=read-only"]);
+    assert_eq!(vm.ok("cat .git"), "gitdir: /run/sendit/git/worktrees/über");
+    // Masking the .git file left /dev/null alone.
+    vm.ok("echo test > /dev/null");
+    // git takes the repository for the user's also while it looks owned by
+    // root, for a moment after root looked at it, but root's git keeps
+    // refusing the user's repositories elsewhere.
+    assert_eq!(
+        vm.root_ok(
+            "ls -la /home/dev/über /run/sendit/git > /dev/null && \
+             setpriv --reuid=dev --regid=dev --clear-groups \
+             git -C /home/dev/über status --porcelain"
+        ),
+        ""
+    );
+    // Which is down to sendit's settings.
+    assert!(
+        vm.root_ok(
+            "ls -la /home/dev/über > /dev/null && \
+             setpriv --reuid=dev --regid=dev --clear-groups env GIT_CONFIG_NOSYSTEM=1 \
+             git -C /home/dev/über status 2>&1 || true"
+        )
+        .contains("dubious ownership")
+    );
+    vm.ok("git init -q /tmp/r");
+    assert!(
+        vm.root_ok("git -C /tmp/r status 2>&1 || true")
+            .contains("dubious ownership")
+    );
+    assert_eq!(vm.ok("git rev-parse --abbrev-ref HEAD"), "feat");
+    assert_eq!(vm.ok("git log --format=%s"), "first");
+    assert_eq!(vm.ok("git status --porcelain"), "");
+    // Each worktree at a path that exists here, so that none looks gone.
+    assert_eq!(
+        vm.ok("git worktree list --porcelain | grep ^worktree"),
+        "worktree /run/sendit/git\n\
+         worktree /home/dev/über\n\
+         worktree /run/sendit/worktrees/other"
+    );
+    assert_eq!(vm.ok("git worktree prune -n -v 2>&1"), "");
+    vm.fails(&format!("{commit} --allow-empty -m second"));
+    vm.fails("touch /run/sendit/git/x");
+    vm.fails("echo 'gitdir: x' > .git");
+    vm.stop();
+
+    // Read-write: commits land in the Mac's repository, and git in the VM
+    // leaves the other worktrees alone.
+    let vm = worktree.run(&["--expose-git"]);
+    vm.ok(&format!(
+        "echo new > new.txt && git add new.txt && {commit} -m second"
+    ));
+    vm.ok("git worktree prune && git gc -q");
+    vm.fails("echo x > /run/sendit/git/worktrees/other/gitdir");
+    vm.fails("echo 'gitdir: x' > .git");
+    vm.ok("echo test > /dev/null");
+    // Included once, however often the VM booted.
+    assert_eq!(
+        vm.ok("grep -c 'path = /run/sendit/meta/gitconfig' /etc/gitconfig"),
+        "1"
+    );
+    vm.stop();
+    assert_eq!(host_git(&feat, &["log", "-1", "--format=%s"]), "second");
+    assert_eq!(host_git(&feat, &["status", "--porcelain"]), "");
+    let list = git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(list.matches("worktree ").count(), 3, "{list}");
+    assert!(!list.contains("prunable"), "{list}");
+    assert_eq!(fs::read_to_string(feat.join(".git")).unwrap(), dot_git);
+    assert_eq!(fs::read_to_string(&back_link).unwrap(), back);
 }
 
 #[test]

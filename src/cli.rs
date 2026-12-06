@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
-use crate::config::{MountSpec, Resources, Settings};
+use crate::config::{GitAccess, MountSpec, Resources, Settings};
 use crate::network::{Allow, Mode};
 use crate::paths::{ImageName, VmName};
 
@@ -28,13 +28,32 @@ impl Cli {
     /// Parses `args` like `try_parse_from`, and also rejects `-n` together
     /// with `-C`: clap's `conflicts_with` misses them when they are given
     /// on different levels, e.g. `sendit -n app stop -C dir`. Rejects `-n`
-    /// for commands that don't act on one project, too.
+    /// for commands that don't act on one project, too. And it rejects a
+    /// value for `--expose-git` without `=`, e.g. `--expose-git read-only`,
+    /// which clap takes for read-write access and a command to run.
     pub fn try_parse_checked_from<I, T>(args: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
-        let cli = Self::try_parse_from(args)?;
+        let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        let cli = Self::try_parse_from(&args)?;
+        // The command is the arguments' tail; its first word right after a
+        // bare `--expose-git` was meant as the flag's value.
+        if let Command::Run(run) = &cli.command
+            && let Some(first) = run.command.first()
+            && ["false", "read-only", "true"].contains(&first.as_str())
+            && args.len() > run.command.len()
+            && args[args.len() - run.command.len() - 1] == "--expose-git"
+        {
+            return Err(Self::command().error(
+                ErrorKind::ValueValidation,
+                format!(
+                    "a value for '--expose-git' goes after '=': '--expose-git={first}'; to \
+                     run `{first}` in the VM, put -- before it"
+                ),
+            ));
+        }
         if cli.name.is_some() && cli.project.is_some() {
             return Err(Self::command().error(
                 ErrorKind::ArgumentConflict,
@@ -196,9 +215,19 @@ pub struct RunArgs {
     #[arg(long)]
     pub read_only: bool,
 
-    /// Let the VM see the project's .git directory (hidden by default)
-    #[arg(long)]
-    pub expose_git: bool,
+    /// Let the VM see and change the project's git repository, or with
+    /// =read-only, only read it, e.g. for git log and git diff; =false
+    /// hides it, the default. For a linked worktree, this shares the main
+    /// worktree's .git, which holds the history of every branch
+    #[arg(
+        long,
+        value_name = "ACCESS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        hide_possible_values = true
+    )]
+    pub expose_git: Option<GitAccess>,
 
     /// Base image to create the VM from; an existing VM must have been
     /// made from it [default: `image` from the config file, else the one
@@ -264,7 +293,7 @@ impl RunArgs {
             disk_size: None,
             mounts: self.mounts.clone(),
             read_only: self.read_only.then_some(true),
-            expose_git: self.expose_git.then_some(true),
+            expose_git: self.expose_git,
             banner: None,
             image: self.image.clone(),
             network: self.network,
@@ -317,7 +346,7 @@ mod tests {
         assert_eq!(settings.memory, Some(ByteSize::gib(8)));
         assert_eq!(settings.mounts.len(), 2);
         assert_eq!(settings.read_only, Some(true));
-        assert_eq!(settings.expose_git, Some(true));
+        assert_eq!(settings.expose_git, Some(GitAccess::ReadWrite));
         assert_eq!(settings.image, Some("rust".parse().unwrap()));
         assert_eq!(settings.network, Some(Mode::Offline));
         assert_eq!(
@@ -329,6 +358,56 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["sendit", "run", "--network", "offline"]).is_err());
         assert!(Cli::try_parse_from(["sendit", "run", "--network-allow", "x.com"]).is_err());
+    }
+
+    #[test]
+    fn parses_expose_git() {
+        let run = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["sendit", "run"], args].concat())?;
+            let Command::Run(args) = cli.command else {
+                panic!("expected run")
+            };
+            Ok::<_, clap::Error>((args.settings().expose_git, args.command))
+        };
+        assert_eq!(run(&[]).unwrap().0, None);
+        assert_eq!(
+            run(&["--expose-git"]).unwrap().0,
+            Some(GitAccess::ReadWrite)
+        );
+        assert_eq!(
+            run(&["--expose-git=read-only"]).unwrap().0,
+            Some(GitAccess::ReadOnly)
+        );
+        assert_eq!(
+            run(&["--expose-git=false"]).unwrap().0,
+            Some(GitAccess::Hidden)
+        );
+        // Only with `=`: a word after the flag is the command to run.
+        assert_eq!(
+            run(&["--expose-git", "ls"]).unwrap(),
+            (Some(GitAccess::ReadWrite), vec!["ls".to_string()])
+        );
+        // Unless it looks like a value, which would give more access than
+        // asked for.
+        for value in ["read-only", "false", "true"] {
+            let args = ["sendit", "run", "--expose-git", value];
+            let error = Cli::try_parse_checked_from(args).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+            assert!(error.to_string().contains("--expose-git="), "{error}");
+        }
+        let cli = Cli::try_parse_checked_from(["sendit", "run", "--expose-git", "--", "true"]);
+        let Command::Run(args) = cli.unwrap().command else {
+            panic!("expected run")
+        };
+        assert_eq!(args.command, ["true"]);
+        for args in [
+            &["sendit", "run", "--", "tool", "--expose-git", "true"][..],
+            &["sendit", "run", "tool", "--expose-git", "true"],
+            &["sendit", "run", "--expose-git=true", "true"],
+        ] {
+            assert!(Cli::try_parse_checked_from(args).is_ok(), "{args:?}");
+        }
+        assert!(run(&["--expose-git=yes"]).is_err());
     }
 
     #[test]

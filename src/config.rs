@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::network::{Allow, Mode, Network};
@@ -190,7 +190,9 @@ pub struct Settings {
     pub mounts: Vec<MountSpec>,
     /// Whether the project directory is shared read-only.
     pub read_only: Option<bool>,
-    pub expose_git: Option<bool>,
+    /// What the VM may do with the project's git repository: `false`,
+    /// `"read-only"` or `true`.
+    pub expose_git: Option<GitAccess>,
     /// Whether the login message starts with the "Send It" banner.
     pub banner: Option<bool>,
     /// The base image a new VM is created from, and the one an existing VM
@@ -201,6 +203,67 @@ pub struct Settings {
     /// Destinations the VM may connect to whatever `network` says.
     #[serde(default)]
     pub network_allow: Vec<Allow>,
+}
+
+/// What a VM may do with its project's git repository: its `.git`, and for
+/// a linked worktree, the main worktree's `.git`, which holds the history.
+/// Written as `expose-git = false`, `"read-only"` or `true`, and on the
+/// command line as `--expose-git[=false|read-only|true]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum GitAccess {
+    /// `.git` is hidden.
+    #[default]
+    #[value(name = "false")]
+    Hidden,
+    /// git in the VM reads the history and status but changes nothing.
+    #[value(name = "read-only")]
+    ReadOnly,
+    /// The VM may change anything, including the hooks and config that git
+    /// on the Mac runs.
+    #[value(name = "true")]
+    ReadWrite,
+}
+
+impl GitAccess {
+    /// In words, for `status`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::ReadOnly => "read-only",
+            Self::ReadWrite => "read-write",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GitAccess {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = GitAccess;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(r#"false, "read-only" or true"#)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<GitAccess, E> {
+                Ok(if v {
+                    GitAccess::ReadWrite
+                } else {
+                    GitAccess::Hidden
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<GitAccess, E> {
+                match v {
+                    "read-only" => Ok(GitAccess::ReadOnly),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// Optional CPUs and memory: the `[images.<name>]` tables, or the flags that
@@ -261,7 +324,7 @@ pub struct VmSettings {
     /// Guest paths are normalized absolute UTF-8 paths without control
     /// characters or surrounding spaces.
     pub mounts: Vec<Mount>,
-    pub expose_git: bool,
+    pub expose_git: GitAccess,
     pub banner: bool,
     /// `None` unless a layer chooses one: the VM keeps its image, and a new
     /// one is created from `default`.
@@ -354,7 +417,7 @@ impl Config {
         let mut memory = DEFAULT_MEMORY;
         let mut disk_size = DEFAULT_DISK_SIZE;
         let mut read_only = false;
-        let mut expose_git = false;
+        let mut expose_git = GitAccess::Hidden;
         let mut banner = true;
         let mut network = Network::default();
         let mut mounts = vec![Mount {
@@ -665,7 +728,7 @@ mod tests {
         assert_eq!(config.defaults.mounts.len(), 1);
         let project = &config.projects[Path::new("/tmp/foo")];
         assert_eq!(project.cpus, Some(8));
-        assert_eq!(project.expose_git, Some(true));
+        assert_eq!(project.expose_git, Some(GitAccess::ReadWrite));
         assert_eq!(project.image, Some("rust".parse().unwrap()));
         assert_eq!(config.defaults.network, Some(Mode::Open));
         assert_eq!(project.network, Some(Mode::Offline));
@@ -682,6 +745,16 @@ mod tests {
         assert!(Config::parse("image = \"Rust\"").is_err());
         assert!(Config::parse("[images.\"../x\"]\ncpus = 1").is_err());
         assert!(Config::parse("network = \"offline\"").is_err());
+        let git = |text: &str| Config::parse(text).map(|c| c.defaults.expose_git);
+        assert_eq!(git("expose-git = false").unwrap(), Some(GitAccess::Hidden));
+        assert_eq!(
+            git("expose-git = \"read-only\"").unwrap(),
+            Some(GitAccess::ReadOnly)
+        );
+        let err = git("expose-git = \"yes\"").unwrap_err().to_string();
+        assert!(err.contains(r#"false, "read-only" or true"#), "{err}");
+        assert!(git("expose-git = \"true\"").is_err());
+        assert!(git("expose-git = 1").is_err());
         // Images only set resources.
         assert!(Config::parse("[images.rust]\nnetwork = \"open\"").is_err());
         assert!(Config::parse("network-allow = [\"example.com\"]").is_err());
@@ -792,7 +865,14 @@ mod tests {
         assert_eq!(vm.cpus, 1);
         assert_eq!(vm.memory, ByteSize::gib(1));
         assert_eq!(vm.disk_size, DEFAULT_DISK_SIZE);
-        assert!(vm.expose_git);
+        assert_eq!(vm.expose_git, GitAccess::ReadWrite);
+        // A later layer hides it again.
+        let hide = Settings {
+            expose_git: Some(GitAccess::Hidden),
+            ..Settings::default()
+        };
+        let hidden = config.resolve(&fx.paths, &fx.project, &hide, &fx.dir, false);
+        assert_eq!(hidden.unwrap().expose_git, GitAccess::Hidden);
         assert_eq!(vm.image, None);
         assert_eq!(vm.network.mode, Mode::Offline);
         // In layer order, each once.

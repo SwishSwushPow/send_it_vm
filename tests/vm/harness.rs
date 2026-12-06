@@ -341,9 +341,16 @@ impl Project {
         let dir = projects.join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        Self::existing(env, dir)
+    }
+
+    /// The project in `dir`, which the test made, e.g. a git worktree,
+    /// without a VM to start with. Named after its folder.
+    pub fn existing(env: &'static Env, dir: PathBuf) -> Self {
+        let name = dir.file_name().unwrap().to_str().unwrap().to_string();
         let project = Self {
             env,
-            name: name.into(),
+            name,
             dir,
             runs: Default::default(),
         };
