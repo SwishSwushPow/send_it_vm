@@ -95,7 +95,7 @@ pub fn git_limit(settings: &VmSettings) -> Option<&'static str> {
             .then_some("the repository's .git is above the project, out of the VM's sight")
     } else if git == Git::Hidden {
         Some(
-            "its .git is a symlink, or a file that isn't a linked worktree's, which can't be \
+            "the project's .git is a symlink, or a file that isn't a linked worktree's, which can't be \
              shared read-only, so it is treated as with expose-git = false",
         )
     } else if git == Git::Exposed
@@ -104,7 +104,7 @@ pub fn git_limit(settings: &VmSettings) -> Option<&'static str> {
         // E.g. a submodule's, whose repository is in the superproject's
         // `.git`, or one that names the Mac's path of the project.
         Some(
-            "its .git leads outside the project, or by a path on the Mac, where the VM \
+            "the project's .git leads outside the project, or by a path on the Mac, where the VM \
              doesn't see the repository",
         )
     } else {

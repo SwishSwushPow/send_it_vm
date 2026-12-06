@@ -1,6 +1,6 @@
 #!/bin/bash
-# Tells Claude Code about the VM it runs in: no sudo, the hidden .git, and
-# that the project runs on the Mac later. Installed as the managed memory
+# Tells Claude Code about the VM it runs in: no sudo, what it may do with
+# .git, and that the project runs on the Mac later. Installed as the managed memory
 # file, which Claude Code loads in addition to the user's and the project's
 # CLAUDE.md. It lives outside the home directory, so a ~/.claude shared from
 # the Mac doesn't hide it, and belongs to root, so the agent can't change it.
@@ -35,12 +35,19 @@ machine on the user's Mac, made for running coding agents against one project.
   read-only.
 
 ## Git
-- The project's `.git` is normally hidden on purpose: git reports "not a git
-  repository" or an empty `.git`. Don't work around it. Never run `git init`,
-  and never create `.git` directories, submodules or nested repositories
-  anywhere in the project. Leave commits to the user and summarize your
+- The user decides what you may do with the project's git repository, on
+  purpose:
+  - Hidden, the default: git reports "not a git repository" or an empty
+    `.git`.
+  - Read-only: `git status`, `diff`, `log` and `blame` work; commits,
+    branches, stashes and anything else that writes fail with "Read-only
+    file system".
+  - Read-write: git works fully.
+- Don't work around any of these. Never run `git init`, and never create
+  `.git` directories, submodules or nested repositories anywhere in the
+  project. Leave commits to the user unless they ask, and summarize your
   changes instead.
-- If git does work here, don't modify `.git/config` or hooks.
+- Don't modify `.git/config` or hooks.
 
 ## Changing the project
 - The user will build and run this project on their Mac. Don't change build
@@ -48,8 +55,8 @@ machine on the user's Mac, made for running coding agents against one project.
   files unless the task needs it, and point out any such change explicitly.
 - Dependencies built here are Linux/arm64 builds. Say so when you install them
   into the project (e.g. `node_modules`, a `.venv`).
-- If writes to the project fail with "Read-only file system", the user shared
-  it read-only on purpose. Don't look for a way around it; put build output
+- If writes to the project's own files (not git's) fail with "Read-only file
+  system", the user shared it read-only on purpose. Don't look for a way around it; put build output
   elsewhere (e.g. `CARGO_TARGET_DIR=~/target`).
 EOF
 sudo install -D -o root -g root -m 644 "$tmp" /etc/claude-code/CLAUDE.md

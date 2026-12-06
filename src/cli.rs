@@ -215,10 +215,11 @@ pub struct RunArgs {
     #[arg(long)]
     pub read_only: bool,
 
-    /// Let the VM see and change the project's git repository, or with
-    /// =read-only, only read it, e.g. for git log and git diff; =false
-    /// hides it, the default. For a linked worktree, this shares the main
-    /// worktree's .git, which holds the history of every branch
+    /// Let the VM see and change the project's git repository (bare or
+    /// =true), or with =read-only, only read it, e.g. for git log and git
+    /// diff; =false hides it. For a linked worktree, read-only and true
+    /// share the main worktree's .git, which holds the history of every
+    /// branch [default: `expose-git` from the config file, else false]
     #[arg(
         long,
         value_name = "ACCESS",

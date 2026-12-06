@@ -5,8 +5,19 @@
 ### Added
 
 - `expose-git = "read-only"`, or `sendit run --expose-git=read-only`, lets git in the VM read the project's repository but not change it: `git status`, `diff`, `log` and `blame` work, commits and branches fail, and the VM still changes the code, e.g. for an agent that should draw on the history but not commit. `true` and a bare `--expose-git` still share it read-write, and `--expose-git=false` hides it again where the config exposes it.
-- Git works in a linked worktree's VM: with `expose-git`, read-only or read-write, the VM shares the main worktree's `.git`, which holds the history, and the worktree's `.git` file in the VM points there. Before, git in it found no repository. So a project table with `expose-git = true`, which its worktrees use too, now gives each worktree's VM the main worktree's `.git` read-write, with every branch.
-- With `.git` exposed, git in the VM no longer takes the repository for someone else's when the VM's root has just looked at it, nor reads every file again because the Mac's index doesn't match, and `git gc` there leaves the metadata of worktrees whose paths only the Mac has. Its `/etc/gitconfig` includes a few settings for that.
+- Git works in a linked worktree's VM: with `expose-git` read-only or `true`, the VM shares the main worktree's `.git`, which holds the history, and the worktree's `.git` file in the VM points there. Before, git in it found no repository.
+- `sendit run` and `sendit status` say when git in the VM can't use the repository as `expose-git` asks, e.g. for a project in a subdirectory of the repository, or a submodule's `.git` file with `"read-only"`.
+
+### Changed
+
+- A project table with `expose-git = true`, which the project's worktrees use too, now gives each worktree's VM the main worktree's `.git` read-write, with every branch, the hooks and the config.
+- `sendit status` shows `.git` as `read-only` or `read-write` where it showed `visible`.
+- `sendit run --expose-git true`, `false` or `read-only` is an error that asks for `--expose-git=VALUE`. Before, `true` and `false` ran as the command in the VM; with `--` before them, they still do.
+- `provision-scripts/claude-md.sh` tells agents in the VM what hidden, read-only and read-write `.git` look like, so that a commit failing with "Read-only file system" isn't taken for a read-only project. Copy it to `~/.config/sendit/provision-scripts/` again.
+
+### Fixed
+
+- With `expose-git` read-only or `true`, git in the VM no longer takes the repository for someone else's when the VM's root has just looked at it, nor reads every file again because the Mac's index doesn't match, and `git gc` there leaves the metadata of worktrees whose paths only the Mac has. The VM's `/etc/gitconfig` includes a few settings for that.
 
 ## 0.11.0 - 2026-11-12
 

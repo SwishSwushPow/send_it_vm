@@ -22,13 +22,13 @@
 #
 # Setup, in the Tailscale admin console:
 # 1. Access controls: let tag:sendit exist, let your devices reach it and
-#    log in as dev (never root, which could unmount the hidden .git). Keep
-#    tag:sendit out of every "src": a tagged device can only start
-#    connections that the policy grants it, so the agent can't reach the
-#    rest of your tailnet. That means replacing the default policy's
-#    allow-all grant, whose "*" source includes tag:sendit, with the
-#    "autogroup:member" one below, which lets your own devices reach each
-#    other as before.
+#    log in as dev (never root, which could lift the mask or read-only
+#    mount over .git). Keep tag:sendit out of every "src": a tagged device
+#    can only start connections that the policy grants it, so the agent
+#    can't reach the rest of your tailnet. That means replacing the default
+#    policy's allow-all grant, whose "*" source includes tag:sendit, with
+#    the "autogroup:member" one below, which lets your own devices reach
+#    each other as before.
 #      "tagOwners": { "tag:sendit": ["autogroup:admin"] },
 #      "grants": [
 #        { "src": ["autogroup:member"], "dst": ["*"], "ip": ["*"] },
