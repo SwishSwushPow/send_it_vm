@@ -19,8 +19,10 @@ jobs:
     # macOS runner.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      - run: cargo audit
+      # Yanked, unmaintained and unsound crates are only warnings by default,
+      # which leave the job green.
+      - run: cargo audit --deny warnings

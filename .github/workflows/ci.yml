@@ -21,7 +21,7 @@ jobs:
     # sendit only builds on macOS on Apple silicon; macos-latest is arm64.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
