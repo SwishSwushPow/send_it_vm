@@ -72,7 +72,7 @@ The project is mounted at `/home/dev/<name>`, where login shells start. `run` al
 
 ## Configuration
 
-`~/.config/sendit/config.toml`. Top-level keys apply to all projects, `[images.<name>]` overrides CPUs and memory for an image and its VMs, and `[projects."<path>"]` overrides both for one project. Flags override everything; mounts and `network-allow` entries from all layers are combined.
+`~/.config/sendit/config.toml`. Top-level keys apply to all projects, `[images.<name>]` overrides them for the VMs made from one image, and `[projects."<path>"]` overrides both for one project. All three take the same keys, except that `[images.<name>]` can't set `image`. Flags override everything; mounts and `network-allow` entries from all layers are combined. Building an image uses only `cpus` and `memory`, from the top level and its `[images.<name>]`.
 
 ```toml
 cpus = 4                  # default 2
@@ -85,8 +85,9 @@ network-allow = ["host:11434"]  # let VMs reach port 11434 on the Mac, e.g. Olla
 
 image = "rust"            # the base image new VMs are made from; default "default"
 
-[images.rust]             # CPUs and memory for building one image and its VMs
-cpus = 6
+[images.rust]             # for the VMs made from one image
+cpus = 6                  # cpus and memory also apply to building it
+disk-size = "200G"
 
 [projects."~/Code/app"]
 expose-git = "read-only"  # false (the default), "read-only" or true
@@ -149,7 +150,7 @@ A script can ask for host directories to be shared with the image's VMs, in comm
 # sendit-mount: ~/.cargo/registry:/home/dev/.cargo/registry
 ```
 
-These take the same form as `--mount`, with host paths absolute or starting with `~`, and come after the top-level mounts and before the project's. A host directory that doesn't exist is left out with a notice. A script's mounts apply to every image that calls it, even from an `if` that doesn't run. Each VM keeps those of the build it was made from, so a changed mount line takes a rebuild of the image and a `sendit reset` of the VMs that should get it. `sendit provision` lists them and `sendit status` shows them. Read the mount lines of a script you copy: they give the VM access to files on the Mac.
+These take the same form as `--mount`, with host paths absolute or starting with `~`, and come after the top-level mounts and before those of `[images.<name>]` and the project's. A host directory that doesn't exist is left out with a notice. A script's mounts apply to every image that calls it, even from an `if` that doesn't run. Each VM keeps those of the build it was made from, so a changed mount line takes a rebuild of the image and a `sendit reset` of the VMs that should get it. `sendit provision` lists them and `sendit status` shows them. Read the mount lines of a script you copy: they give the VM access to files on the Mac.
 
 [`provision-scripts/`](provision-scripts) has example scripts:
 

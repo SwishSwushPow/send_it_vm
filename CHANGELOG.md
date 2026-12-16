@@ -14,6 +14,7 @@
 - `sendit status` shows `.git` as `read-only` or `read-write` where it showed `visible`.
 - `sendit run --expose-git true`, `false` or `read-only` is an error that asks for `--expose-git=VALUE`. Before, `true` and `false` ran as the command in the VM; with `--` before them, they still do.
 - `provision-scripts/claude-md.sh` tells agents in the VM what hidden, read-only and read-write `.git` look like, so that a commit failing with "Read-only file system" isn't taken for a read-only project. Copy it to `~/.config/sendit/provision-scripts/` again.
+- `[images.<name>]` takes every setting that the top level and `[projects."<path>"]` take, except `image`: besides `cpus` and `memory`, also `disk-size`, `mounts`, `read-only`, `expose-git`, `banner`, `network` and `network-allow`. They apply to the VMs made from the image; building it still uses only `cpus` and `memory`.
 
 ### Fixed
 

@@ -5,8 +5,10 @@
 //! the config file, the `[images.<name>]` table of the VM's image along with
 //! the mounts its custom scripts ask for, the matching `[projects."<path>"]`
 //! table (for a linked git worktree without one, its main worktree's), CLI
-//! flags. Scalars are overridden by higher layers; mounts and the
-//! destinations `network-allow` lets through accumulate across layers.
+//! flags. Every layer of the config file takes the same settings, except that
+//! `[images.<name>]` can't choose an `image`. Scalars are overridden by higher
+//! layers; mounts and the destinations `network-allow` lets through accumulate
+//! across layers.
 //! Provisioning a base image takes its CPUs and memory from the top-level
 //! keys, then the image's `[images.<name>]` table, then the flags of
 //! `sendit provision`.
@@ -18,7 +20,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::network::{Allow, Mode, Network};
 use crate::paths::{ImageName, Paths, Project};
@@ -236,7 +238,7 @@ impl GitAccess {
 }
 
 impl<'de> Deserialize<'de> for GitAccess {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
 
         impl serde::de::Visitor<'_> for Visitor {
@@ -266,10 +268,8 @@ impl<'de> Deserialize<'de> for GitAccess {
     }
 }
 
-/// Optional CPUs and memory: the `[images.<name>]` tables, or the flags that
-/// `run` and `provision` share.
-#[derive(Args, Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Optional CPUs and memory: the flags that `run` and `provision` share.
+#[derive(Args, Clone, Debug, Default)]
 pub struct Resources {
     /// Number of virtual CPUs
     #[arg(long)]
@@ -285,11 +285,27 @@ pub struct Resources {
 pub struct Config {
     #[serde(flatten)]
     pub defaults: Settings,
-    /// Resources for building single images and the VMs made from them.
-    #[serde(default)]
-    pub images: BTreeMap<ImageName, Resources>,
+    /// Settings for the VMs made from single images, none of which choose an
+    /// `image`. The CPUs and memory are also for building the image.
+    #[serde(default, deserialize_with = "image_tables")]
+    pub images: BTreeMap<ImageName, Settings>,
     #[serde(default)]
     pub projects: BTreeMap<PathBuf, Settings>,
+}
+
+/// Reads the `[images.<name>]` tables. They apply once the image is chosen,
+/// so they can't choose one.
+fn image_tables<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<ImageName, Settings>, D::Error> {
+    let images = BTreeMap::<ImageName, Settings>::deserialize(deserializer)?;
+    if let Some((name, _)) = images.iter().find(|(_, table)| table.image.is_some()) {
+        return Err(serde::de::Error::custom(format!(
+            "[images.{name}] can't set `image`: set it at the top level or in a \
+             [projects.\"<path>\"] table"
+        )));
+    }
+    Ok(images)
 }
 
 /// Fully resolved CPUs and memory for provisioning the base image.
@@ -399,13 +415,9 @@ impl Config {
         // The chosen image, else the one the VM was made from. `run` refuses
         // to start a VM when the two differ.
         let image = project_vm::image(paths, project, chosen.as_ref());
-        let resources = self.images.get(&image).cloned().unwrap_or_default();
-        let image_settings = Settings {
-            cpus: resources.cpus,
-            memory: resources.memory,
-            mounts: script_mounts(paths, project, &image, fresh)?,
-            ..Settings::default()
-        };
+        let mut image_settings = self.images.get(&image).cloned().unwrap_or_default();
+        let script_mounts = script_mounts(paths, project, &image, fresh)?;
+        image_settings.mounts.splice(0..0, script_mounts);
         let layers = [
             (Some(&self.defaults), None),
             (Some(&image_settings), None),
@@ -491,10 +503,12 @@ impl Config {
     ) -> Result<ProvisionSettings> {
         let mut cpus = self.defaults.cpus.unwrap_or(DEFAULT_CPUS);
         let mut memory = self.defaults.memory.unwrap_or(DEFAULT_MEMORY);
-        for layer in self.images.get(image).into_iter().chain([cli]) {
-            cpus = layer.cpus.unwrap_or(cpus);
-            memory = layer.memory.unwrap_or(memory);
+        if let Some(table) = self.images.get(image) {
+            cpus = table.cpus.unwrap_or(cpus);
+            memory = table.memory.unwrap_or(memory);
         }
+        cpus = cli.cpus.unwrap_or(cpus);
+        memory = cli.memory.unwrap_or(memory);
         validate_resources(cpus, memory)?;
         Ok(ProvisionSettings { cpus, memory })
     }
@@ -755,8 +769,6 @@ mod tests {
         assert!(err.contains(r#"false, "read-only" or true"#), "{err}");
         assert!(git("expose-git = \"true\"").is_err());
         assert!(git("expose-git = 1").is_err());
-        // Images only set resources.
-        assert!(Config::parse("[images.rust]\nnetwork = \"open\"").is_err());
         assert!(Config::parse("network-allow = [\"example.com\"]").is_err());
     }
 
@@ -798,13 +810,21 @@ mod tests {
 
         assert!(resolve("[images.rust]\ncpus = 0", none()).is_err());
         assert!(resolve("[images.rust]\nmemory = \"256M\"", none()).is_err());
+
+        // The image's other settings are only for its VMs, where these would
+        // be errors.
+        let vms_only = "[images.rust]\ndisk-size = \"4G\"\nmounts = [\"/not-here\"]\n";
+        assert_eq!(resolve(vms_only, none()).unwrap(), defaults);
     }
 
     #[test]
     fn rejects_unknown_keys() {
         assert!(Config::parse("cpu = 4").is_err());
         assert!(Config::parse("[projects.\"/x\"]\nram = \"4G\"").is_err());
-        assert!(Config::parse("[images.rust]\nimage = \"go\"").is_err());
+        assert!(Config::parse("[images.rust]\nram = \"4G\"").is_err());
+        let err = Config::parse("[images.rust]\nimage = \"go\"").unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("[images.rust] can't set `image`"), "{err}");
     }
 
     struct Fixture {
@@ -971,6 +991,70 @@ mod tests {
     }
 
     #[test]
+    fn images_take_every_other_setting() {
+        let fx = Fixture::new("image-settings");
+        let resolve = |config: &str| {
+            Config::parse(config)
+                .unwrap()
+                .resolve(&fx.paths, &fx.project, &Settings::default(), &fx.dir, false)
+                .unwrap()
+        };
+        let config = r#"
+            image = "rust"
+            disk-size = "20G"
+            banner = true
+            network = "open"
+            network-allow = ["host:1"]
+            mounts = ["~/extra:/top"]
+
+            [images.rust]
+            disk-size = "30G"
+            read-only = true
+            expose-git = "read-only"
+            banner = false
+            network = "none"
+            network-allow = ["host:2"]
+            mounts = ["~/extra:/image"]
+
+            [images.go]
+            disk-size = "40G"
+            mounts = ["~/extra:/go"]
+            "#;
+        let allow =
+            |vm: &VmSettings| -> Vec<_> { vm.network.allow.iter().map(Allow::to_string).collect() };
+        let guests = |vm: &VmSettings| -> Vec<_> {
+            vm.mounts[1..].iter().map(|m| m.guest.clone()).collect()
+        };
+
+        let vm = resolve(config);
+        assert_eq!(vm.disk_size, ByteSize::gib(30));
+        assert!(vm.project().read_only);
+        assert_eq!(vm.expose_git, GitAccess::ReadOnly);
+        assert!(!vm.banner);
+        assert_eq!(vm.network.mode, Mode::Offline);
+        assert_eq!(allow(&vm), ["host:1", "host:2"]);
+        assert_eq!(guests(&vm), ["/top", "/image"].map(PathBuf::from));
+
+        // The project's table ranks above the image's.
+        let vm = resolve(&format!(
+            "{config}\n[projects.\"{}\"]\ndisk-size = \"50G\"\nread-only = false\n\
+             expose-git = false\nbanner = true\nnetwork = \"internet\"\n\
+             network-allow = [\"host:3\"]\nmounts = [\"~/extra:/project\"]\n",
+            fx.project.root.display()
+        ));
+        assert_eq!(vm.disk_size, ByteSize::gib(50));
+        assert!(!vm.project().read_only);
+        assert_eq!(vm.expose_git, GitAccess::Hidden);
+        assert!(vm.banner);
+        assert_eq!(vm.network.mode, Mode::Internet);
+        assert_eq!(allow(&vm), ["host:1", "host:2", "host:3"]);
+        assert_eq!(
+            guests(&vm),
+            ["/top", "/image", "/project"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
     fn resolves_resources_of_the_vm_image() {
         let fx = Fixture::new("vm-image-resources");
         let vm = project_vm::dir(&fx.paths, &fx.project);
@@ -1024,16 +1108,24 @@ mod tests {
         };
 
         // Only VMs made from the image get them, ranked between the
-        // top-level mounts and the project's, and without the missing one.
+        // top-level mounts and the image table's, and without the missing one.
         assert_eq!(resolve(""), [PathBuf::from("/data")]);
         let config = format!(
             "image = \"rust\"\nmounts = [\"~/extra:/top\"]\n\
+             [images.rust]\nmounts = [\"~/extra:/image\"]\n\
              [projects.\"{}\"]\nmounts = [\"~/extra:/project\"]\n",
             fx.project.root.display()
         );
         assert_eq!(
             resolve(&config),
-            ["/top", "/home/dev/.cargo/registry", "/project", "/data"].map(PathBuf::from)
+            [
+                "/top",
+                "/home/dev/.cargo/registry",
+                "/image",
+                "/project",
+                "/data"
+            ]
+            .map(PathBuf::from)
         );
     }
 

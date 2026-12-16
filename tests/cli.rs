@@ -913,11 +913,13 @@ fn asks_before_risky_shares() {
         assert_fails_with(&output, reason);
     }
     // The same for shares from the config file.
-    env.config("mounts = [\"~\"]\n");
-    assert_fails_with(
-        &env.sendit(&["run"]),
-        "~ (read-only) contains your home directory",
-    );
+    for table in ["", "[images.default]\n"] {
+        env.config(&format!("{table}mounts = [\"~\"]\n"));
+        assert_fails_with(
+            &env.sendit(&["run"]),
+            "~ (read-only) contains your home directory",
+        );
+    }
 
     // An ordinary share gets as far as making the VM, which fails on the
     // image's missing disk.
